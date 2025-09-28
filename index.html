@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover" />
+  <title>WebAR Tuas Sederhana - Demo</title>
+  <style>
+    html,body { height:100%; margin:0; font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial;}
+    #ui {
+      position: absolute; left: 10px; top: 10px; background: rgba(255,255,255,0.92);
+      padding:10px; border-radius:8px; box-shadow:0 6px 18px rgba(0,0,0,0.2); max-width:340px;
+    }
+    label{ display:block; font-size:13px; margin-top:8px; color:#111;}
+    select,input[type=range],input[type=number] { width:100%; margin-top:6px; }
+    #info { margin-top:8px; font-size:14px; }
+    #message { margin-top:8px; font-weight:600; color:#111; }
+    #placeHint { position:absolute; left:50%; transform:translateX(-50%); bottom:18px; background: rgba(0,0,0,0.6); color:white; padding:6px 12px; border-radius:20px; font-size:14px;}
+    canvas { display:block; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div><strong>WebAR: Pesawat Sederhana — Tuas (Kelas I)</strong></div>
+    <label for="type">Jenis:</label>
+    <select id="type">
+      <option value="lever1" selected>Tuas (Kelas I)</option>
+      <!-- nanti bisa ditambah katrol, bidang miring -->
+    </select>
+
+    <label for="weight">Berat benda W (N): <span id="wVal">50</span></label>
+    <input id="weight" type="range" min="1" max="200" value="50" />
+
+    <label for="force">Gaya kuasa F (N): <span id="fVal">20</span></label>
+    <input id="force" type="range" min="1" max="200" value="20" />
+
+    <label for="armRatio">Posisi lengan (rasio) — lengan kuasa relatif ke pivot (0.1 - 2.0): <span id="ratioVal">1.2</span></label>
+    <input id="armRatio" type="range" min="0.1" max="2.0" step="0.01" value="1.2" />
+
+    <div id="info">
+      <div>Keuntungan mekanis (eksperimen): <span id="kmExp">-</span></div>
+      <div>Keuntungan mekanis (teoritis, lengan): <span id="kmTheo">-</span></div>
+      <div id="message"></div>
+    </div>
+    <button id="animateBtn" style="margin-top:10px;">Animasi Gerak</button>
+    <div style="font-size:12px; color:#555; margin-top:8px;">
+      Petunjuk: Arahkan kamera ke meja/lantai, tunggu reticle muncul, ketuk layar untuk menempatkan pesawat.
+    </div>
+  </div>
+
+  <div id="placeHint">Arahkan kamera ke permukaan — tunggu titik hijau lalu ketuk untuk menempatkan</div>
+
+  <!-- scripts as ES modules -->
+  <script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.151.3/build/three.module.js';
+    import { ARButton } from 'https://unpkg.com/three@0.151.3/examples/jsm/webxr/ARButton.js';
+
+    let camera, scene, renderer;
+    let controller;
+    let reticle; // placement reticle
+    let xrHitTestSource = null;
+    let xrRefSpace = null;
+    let placedGroup = null; // group that holds the lever model after placement
+
+    // UI elements
+    const weightRange = document.getElementById('weight');
+    const forceRange = document.getElementById('force');
+    const wValSpan = document.getElementById('wVal');
+    const fValSpan = document.getElementById('fVal');
+    const kmExpSpan = document.getElementById('kmExp');
+    const kmTheoSpan = document.getElementById('kmTheo');
+    const messageDiv = document.getElementById('message');
+    const animateBtn = document.getElementById('animateBtn');
+    const armRatioRange = document.getElementById('armRatio');
+    const ratioValSpan = document.getElementById('ratioVal');
+    const placeHint = document.getElementById('placeHint');
+
+    // initial values
+    let W = Number(weightRange.value); // Newton
+    let F = Number(forceRange.value); // Newton
+    let armRatio = Number(armRatioRange.value); // lengan kuasa / lengan beban
+    updateUI();
+
+    init();
+    animate();
+
+    function init() {
+      // Scene & camera
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera(70, window.innerWidth/window.innerHeight, 0.01, 20);
+
+      // Light
+      const light = new THREE.HemisphereLight(0xffffff, 0xbbbbff, 1);
+      light.position.set(0.5, 1, 0.25);
+      scene.add(light);
+
+      // Renderer
+      renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true });
+      renderer.setPixelRatio(window.devicePixelRatio);
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.xr.enabled = true;
+      document.body.appendChild(renderer.domElement);
+
+      // AR button
+      document.body.appendChild(ARButton.createButton(renderer, { requiredFeatures: ['hit-test'] }));
+
+      // Reticle for placement
+      const ringGeo = new THREE.RingGeometry(0.05, 0.08, 32).rotateX(-Math.PI/2);
+      const ringMat = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
+      reticle = new THREE.Mesh(ringGeo, ringMat);
+      reticle.matrixAutoUpdate = false;
+      reticle.visible = false;
+      scene.add(reticle);
+
+      // Controller for select events (place object)
+      controller = renderer.xr.getController(0);
+      controller.addEventListener('select', onSelect);
+      scene.add(controller);
+
+      // UI event listeners
+      weightRange.addEventListener('input', () => { W = Number(weightRange.value); updateUI(); });
+      forceRange.addEventListener('input', () => { F = Number(forceRange.value); updateUI(); });
+      armRatioRange.addEventListener('input', () => { armRatio = Number(armRatioRange.value); updateUI(); });
+      animateBtn.addEventListener('click', runAnimation);
+
+      window.addEventListener('resize', onWindowResize);
+      renderer.xr.addEventListener('sessionstart', onSessionStart);
+      renderer.xr.addEventListener('sessionend', onSessionEnd);
+    }
+
+    function onWindowResize() {
+      camera.aspect = window.innerWidth/window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    async function onSessionStart() {
+      placeHint.style.display = 'block';
+      const session = renderer.xr.getSession();
+      // set up hit-test source
+      const viewerSpace = await session.requestReferenceSpace('viewer');
+      xrRefSpace = await session.requestReferenceSpace('local');
+      xrHitTestSource = await session.requestHitTestSource({ space: viewerSpace });
+      session.addEventListener('end', () => {
+        xrHitTestSource = null;
+      });
+    }
+
+    function onSessionEnd() {
+      placeHint.style.display = 'none';
+    }
+
+    function onSelect() {
+      if (!reticle.visible) return;
+      if (placedGroup) {
+        // If already placed, move it to new location
+        placedGroup.position.setFromMatrixPosition(reticle.matrix);
+        placedGroup.quaternion.setFromRotationMatrix(reticle.matrix);
+        return;
+      }
+      // Create model at reticle position
+      placedGroup = new THREE.Group();
+
+      // pivot point at group origin
+      const pivot = new THREE.Object3D();
+      pivot.name = 'pivot';
+      placedGroup.add(pivot);
+
+      // create tuas (beam)
+      const beamLength = 0.6; // meters
+      const beamThickness = 0.04;
+      const beamGeo = new THREE.BoxGeometry(beamLength, beamThickness, 0.06);
+      const beamMat = new THREE.MeshStandardMaterial({ color: 0x8b5a2b, metalness:0.2, roughness:0.6 });
+      const beam = new THREE.Mesh(beamGeo, beamMat);
+      beam.name = 'beam';
+      beam.position.set(0, 0.15, 0); // slightly above pivot
+      pivot.add(beam);
+
+      // pivot supports (cone + cylinder)
+      const supportGeo = new THREE.CylinderGeometry(0.03, 0.03, 0.08, 16);
+      const supportMat = new THREE.MeshStandardMaterial({ color:0x333333 });
+      const support = new THREE.Mesh(supportGeo, supportMat);
+      support.position.set(0, 0.08, 0);
+      placedGroup.add(support);
+
+      // weight (on left) - cube to represent mass
+      const weightGeo = new THREE.BoxGeometry(0.08, 0.08, 0.08);
+      const weightMat = new THREE.MeshStandardMaterial({ color:0xff0000 });
+      const weight = new THREE.Mesh(weightGeo, weightMat);
+      weight.name = 'weight';
+      // default left side
+      const leftArm = (beamLength / 2) * -0.4; // left position
+      weight.position.set(leftArm, 0.04, 0);
+      beam.add(weight);
+
+      // force handle (on right) - sphere
+      const handleGeo = new THREE.SphereGeometry(0.04, 16, 12);
+      const handleMat = new THREE.MeshStandardMaterial({ color:0x0000ff });
+      const handle = new THREE.Mesh(handleGeo, handleMat);
+      handle.name = 'forceHandle';
+      const rightArm = (beamLength / 2) * 0.6;
+      handle.position.set(rightArm, 0.04, 0);
+      beam.add(handle);
+
+      // visual line from handle to show applied force vector (arrow)
+      const arrowDir = new THREE.Vector3(0, 1, 0);
+      const arrow = new THREE.ArrowHelper( arrowDir, new THREE.Vector3(), 0.12, 0x0000ff );
+      arrow.name = 'forceArrow';
+      handle.add(arrow);
+
+      // attach a small label (3D text would need font; instead create a plane label)
+      const labelCanvas = makeTextCanvas('Beban', { font: '18px Arial', fillStyle: 'white', bg: 'rgba(0,0,0,0.6)' });
+      const labelTex = new THREE.CanvasTexture(labelCanvas);
+      const labelMat = new THREE.SpriteMaterial({ map: labelTex, transparent:true });
+      const sprite = new THREE.Sprite(labelMat);
+      sprite.scale.set(0.22, 0.08, 1);
+      weight.add(sprite);
+
+      // add the whole placedGroup at reticle pose
+      placedGroup.position.setFromMatrixPosition(reticle.matrix);
+      placedGroup.quaternion.setFromRotationMatrix(reticle.matrix);
+      scene.add(placedGroup);
+
+      // hide placement hint after placed once
+      placeHint.style.display = 'none';
+
+      // update initial geometry positions based on armRatio
+      updateLeverGeometry();
+
+      // feedback
+      messageDiv.textContent = 'Tuas ditempatkan. Sesuaikan W, F, dan rasio lengan lalu tekan Animasi.';
+    }
+
+    // create canvas with text to use as sprite label
+    function makeTextCanvas(text, opts = {}) {
+      const font = opts.font || '24px Arial';
+      const fillStyle = opts.fillStyle || 'white';
+      const bg = opts.bg || null;
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      ctx.font = font;
+      const padding = 8;
+      const w = Math.ceil(ctx.measureText(text).width + padding*2);
+      const h = Math.ceil(parseInt(font,10) + padding*2);
+      canvas.width = w; canvas.height = h;
+      if (bg) {
+        ctx.fillStyle = bg;
+        ctx.fillRect(0,0,w,h);
+      }
+      ctx.font = font;
+      ctx.fillStyle = fillStyle;
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, padding, h/2);
+      return canvas;
+    }
+
+    // update UI text and calculations
+    function updateUI() {
+      wValSpan.textContent = W;
+      fValSpan.textContent = F;
+      ratioValSpan.textContent = armRatio.toFixed(2);
+
+      // theoretical KM based on lengan: if lenganKuasa = armRatio * lenganBeban => KM = lenganKuasa / lenganBeban = armRatio
+      const kmTheo = armRatio;
+      kmTheoSpan.textContent = kmTheo.toFixed(2);
+
+      // experimental KM = W / F (what user would need)
+      const kmExp = (F === 0 ? Infinity : (W / F));
+      kmExpSpan.textContent = kmExp === Infinity ? '∞' : kmExp.toFixed(2);
+
+      // update geometry positions if placed
+      if (placedGroup) updateLeverGeometry();
+    }
+
+    // reposition weight and handle based on armRatio parameter
+    function updateLeverGeometry() {
+      if (!placedGroup) return;
+      const beam = placedGroup.getObjectByName('beam');
+      if (!beam) return;
+      const beamLength = beam.geometry.parameters.width; // as created earlier
+      // set pivot of beam at beam.position (it's already)
+      // set lengan_beban = base * factor, lengan_kuasa = base * factor
+      // We'll set lengan_beban and lengan_kuasa around pivot on beam
+      // Choose base distance so both fit inside beam length
+      const base = beamLength / 4; // some base
+      const l_beban = base / armRatio; // smaller when armRatio increases -> consistent to keep product
+      const l_kuasa = base * armRatio;
+
+      const weight = beam.getObjectByName('weight');
+      const handle = beam.getObjectByName('forceHandle');
+      if (weight) {
+        weight.position.x = -l_beban; // left
+      }
+      if (handle) {
+        handle.position.x = l_kuasa; // right
+      }
+
+      // update display kmTheo more precise via positions
+      const computedKM = Math.abs(l_kuasa / l_beban);
+      kmTheoSpan.textContent = computedKM.toFixed(2);
+    }
+
+    // Animation logic
+    let animating = false;
+    function runAnimation() {
+      if (!placedGroup) {
+        messageDiv.textContent = 'Tolong tempatkan tuas dulu (ketuk layar ketika reticle terlihat).';
+        return;
+      }
+      if (animating) return;
+      animating = true;
+      messageDiv.textContent = 'Animasi berjalan...';
+
+      // compute lengan distances from pivot
+      const beam = placedGroup.getObjectByName('beam');
+      const pivot = placedGroup.getObjectByName('pivot') || placedGroup.children[0];
+      const weight = beam.getObjectByName('weight');
+      const handle = beam.getObjectByName('forceHandle');
+
+      // coordinates in beam local space; pivot is beam.parent (pivot), but beam.position offset above pivot
+      const weightWorld = new THREE.Vector3();
+      const handleWorld = new THREE.Vector3();
+      weight.getWorldPosition(weightWorld);
+      handle.getWorldPosition(handleWorld);
+      pivot.getWorldPosition(new THREE.Vector3()); // not used directly
+
+      // For lever moment calculations, compute horizontal distance in beam local space relative to pivot axis.
+      // Simpler: use X distance in beam's local coordinate (beam.rotation relative to pivot)
+      // Transform world points into pivot local
+      const pivotInverse = new THREE.Matrix4();
+      pivotInverse.copy(pivot.matrixWorld).invert();
+      const wLocal = weightWorld.clone().applyMatrix4(pivotInverse);
+      const hLocal = handleWorld.clone().applyMatrix4(pivotInverse);
+
+      const l_beban = Math.abs(wLocal.x);
+      const l_kuasa = Math.abs(hLocal.x);
+
+      // torque due to W: Tw = W * l_beban ; torque available: T = F * l_kuasa
+      const torqueNeed = W * l_beban;
+      const torqueAvail = F * l_kuasa;
+
+      const canLift = torqueAvail >= torqueNeed;
+
+      // animate rotation around pivot's X axis (we'll rotate beam.parent or beam itself around pivot)
+      // We'll rotate beam (around pivot's position) by small angle.
+      const axis = new THREE.Vector3(0,0,1); // rotate around Z so beam goes up/down in screen coords (beam is along x)
+      const beamPivot = pivot; // pivot object exists
+
+      // we will perform rotation over 1 second
+      const duration = 1000;
+      const start = performance.now();
+      const startRot = beamPivot.rotation.z;
+      // target rotation: negative (lift left) if handle pushes down or up? We'll simply lift weight upward by rotating beam so left side rises
+      const deltaAngle = canLift ? THREE.MathUtils.degToRad( -25 ) : THREE.MathUtils.degToRad( 8 );
+
+      function step(now) {
+        const t = Math.min(1, (now - start) / duration);
+        const ease = easeOutCubic(t);
+        beamPivot.rotation.z = startRot + deltaAngle * ease;
+
+        // also slightly translate weight upward in world for visual
+        if (t >= 1) {
+          // finish
+          if (canLift) {
+            messageDiv.textContent = `Berhasil mengangkat! (Torsi tersedia ${torqueAvail.toFixed(1)} ≥ ${torqueNeed.toFixed(1)}).`;
+          } else {
+            messageDiv.textContent = `Gagal mengangkat. (${torqueAvail.toFixed(1)} < ${torqueNeed.toFixed(1)})`;
+            // small shake
+            shakeObject(beamPivot, 300);
+          }
+          // after some time, return beam back to neutral
+          setTimeout(() => {
+            // animate back
+            const start2 = performance.now();
+            const from = beamPivot.rotation.z;
+            function back(now2) {
+              const tt = Math.min(1, (now2 - start2)/700);
+              const e2 = easeOutCubic(tt);
+              beamPivot.rotation.z = from + (startRot - from) * e2;
+              if (tt < 1) requestAnimationFrame(back);
+              else {
+                animating = false;
+              }
+            }
+            requestAnimationFrame(back);
+          }, 700);
+        } else {
+          requestAnimationFrame(step);
+        }
+      }
+      requestAnimationFrame(step);
+    }
+
+    function shakeObject(obj, ms=300) {
+      const start = performance.now();
+      const orig = obj.rotation.z;
+      function s(now) {
+        const t = (now - start) / ms;
+        if (t >= 1) { obj.rotation.z = orig; return; }
+        obj.rotation.z = orig + Math.sin(t*20) * THREE.MathUtils.degToRad(1.5) * (1 - t);
+        requestAnimationFrame(s);
+      }
+      requestAnimationFrame(s);
+    }
+
+    function easeOutCubic(x) { return 1 - Math.pow(1 - x, 3); }
+
+    // animation loop
+    function animate() {
+      renderer.setAnimationLoop(render);
+    }
+
+    function render(timestamp, frame) {
+      // hit-test / reticle update
+      const session = renderer.xr.getSession();
+      if (session && xrHitTestSource && frame) {
+        const hitTestResults = frame.getHitTestResults(xrHitTestSource);
+        if (hitTestResults.length > 0) {
+          const hit = hitTestResults[0];
+          const pose = hit.getPose(renderer.xr.getReferenceSpace());
+          reticle.visible = true;
+          reticle.matrix.fromArray(pose.transform.matrix);
+          placeHint.style.display = 'block';
+        } else {
+          reticle.visible = false;
+        }
+      }
+
+      renderer.render(scene, camera);
+    }
+
+  </script>
+</body>
+</html>
